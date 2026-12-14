@@ -8,29 +8,45 @@ SamplerEngine::SamplerEngine()
 
 void SamplerEngine::prepare(double sr, int blockSz)
 {
+    const juce::ScopedLock lock(sampleLock);
     sampleRate = sr;
+    // Conservative maximum at the minimum pitch ratio, not nominal duration.
+    tailSeconds.store(static_cast<double>(sampleLength) / (sourceSampleRate * 0.1));
     blockSize  = blockSz;
     playheadPos = 0.0;
     isPlaying   = false;
 }
 
-void SamplerEngine::loadSample(const juce::File& file)
+bool SamplerEngine::loadSample(const juce::File& file)
 {
-    auto* reader = formatManager.createReaderFor(file);
-    if (reader == nullptr) return;
+    std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(file));
+    if (reader == nullptr || reader->lengthInSamples <= 0 || reader->numChannels == 0
+        || reader->sampleRate <= 0.0
+        || reader->lengthInSamples > std::numeric_limits<int>::max())
+        return false;
 
-    sampleLength = (int)reader->lengthInSamples;
-    sampleBuffer.setSize((int)reader->numChannels, sampleLength);
-    reader->read(&sampleBuffer, 0, sampleLength, 0, true, true);
-    delete reader;
-    sampleLoaded = true;
-    playheadPos  = 0.0;
+    juce::AudioBuffer<float> decoded(static_cast<int>(reader->numChannels),
+                                     static_cast<int>(reader->lengthInSamples));
+    if (!reader->read(&decoded, 0, decoded.getNumSamples(), 0, true, true))
+        return false;
+
+    // File decoding occurs outside the lock. Only the quick buffer swap blocks
+    // the audio callback, avoiding a race when a sample is dropped during play.
+    const juce::ScopedLock lock(sampleLock);
+    sampleBuffer = std::move(decoded);
+    sampleLength = sampleBuffer.getNumSamples();
+    sourceSampleRate = reader->sampleRate;
+    tailSeconds.store(static_cast<double>(sampleLength) / (sourceSampleRate * 0.1));
+    sampleLoaded.store(true);
+    playheadPos = 0.0;
+    isPlaying = false;
+    return true;
 }
 
 void SamplerEngine::triggerNote(int midiNote, float velocity)
 {
     currentMidiNote = (float)midiNote;
-    currentVelocity = velocity / 127.0f;
+    currentVelocity = juce::jlimit(0.0f, 1.0f, velocity);
     playheadPos     = 0.0;
     isPlaying       = true;
 }
@@ -46,35 +62,19 @@ void SamplerEngine::processMidi(juce::MidiBuffer& midi,
                                 const std::array<float, 512>& timingMap,
                                 float sidechainPitchHz,
                                 float tightness,       // 0.0 – 1.0
-                                float harmonicBlend)   // 0.0 – 1.0
+                                float harmonicBlend,
+                                float outputGain,
+                                bool clearOutput)
 {
-    outputBuf.clear();
-    if (!sampleLoaded) return;
+    if (clearOutput)
+        outputBuf.clear();
+    if (outputBuf.getNumChannels() == 0 || outputBuf.getNumSamples() == 0)
+        return;
 
-    // Process MIDI events
-    for (const auto meta : midi)
-    {
-        auto msg = meta.getMessage();
-        if (msg.isNoteOn())
-            triggerNote(msg.getNoteNumber(), (float)msg.getVelocity());
-        else if (msg.isNoteOff())
-            releaseNote(msg.getNoteNumber());
-    }
-
-    if (!isPlaying) return;
-
-    // --- Pitch ratio: MIDI note vs root note of sample ---
-    float midiRatio = std::pow(2.0f, (currentMidiNote - rootNote) / 12.0f);
-
-    // --- Harmonic blend: shift toward sidechain pitch if > 0 ---
-    float finalPitchHz = 0.0f;
-    if (harmonicBlend > 0.0f && sidechainPitchHz > 20.0f)
-    {
-        float midiHz      = 440.0f * std::pow(2.0f, (currentMidiNote - 69.0f) / 12.0f);
-        float blendedHz   = midiHz * (1.0f - harmonicBlend) + sidechainPitchHz * harmonicBlend;
-        float rootHz      = 440.0f * std::pow(2.0f, (rootNote - 69.0f) / 12.0f);
-        midiRatio         = blendedHz / rootHz;
-    }
+    // All playback-state reads/writes share the sample-swap lock.
+    const juce::ScopedLock lock(sampleLock);
+    if (!sampleLoaded.load() || sampleLength <= 0 || sampleBuffer.getNumChannels() == 0)
+        return;
 
     auto* outL = outputBuf.getWritePointer(0);
     auto* outR = outputBuf.getNumChannels() > 1 ? outputBuf.getWritePointer(1) : nullptr;
@@ -82,32 +82,58 @@ void SamplerEngine::processMidi(juce::MidiBuffer& midi,
     const auto* srcL = sampleBuffer.getReadPointer(0);
     const auto* srcR = sampleBuffer.getNumChannels() > 1 ? sampleBuffer.getReadPointer(1) : srcL;
 
-    for (int i = 0; i < blockSize; ++i)
+    const int numSamples = outputBuf.getNumSamples();
+    const int mapSize = static_cast<int>(timingMap.size());
+
+    const auto render = [&](int start, int end)
     {
-        if ((int)playheadPos >= sampleLength)
+        if (!isPlaying)
+            return;
+        float midiRatio = std::pow(2.0f, (currentMidiNote - rootNote) / 12.0f);
+        if (harmonicBlend > 0.0f && sidechainPitchHz > 20.0f)
         {
-            isPlaying = false;
-            break;
+            const float midiHz = 440.0f * std::pow(2.0f, (currentMidiNote - 69.0f) / 12.0f);
+            const float blendedHz = midiHz * (1.0f - harmonicBlend) + sidechainPitchHz * harmonicBlend;
+            const float rootHz = 440.0f * std::pow(2.0f, (rootNote - 69.0f) / 12.0f);
+            midiRatio = blendedHz / rootHz;
         }
-
-        // --- DTW Pocket Control: warp playhead with sidechain timing map ---
-        // timingMap[i] is 0.0–1.0 onset pull strength from the analyzer
-        // tightness scales how hard we snap the playhead forward on transients
-        double warpDelta    = (double)timingMap[i] * (double)tightness * 2.0;
-        double playbackRate = midiRatio + warpDelta;
-        playbackRate        = juce::jmax(0.1, juce::jmin(4.0, playbackRate));  // safety clamp
-
-        // Linear interpolation for sub-sample playback
-        int    idx    = (int)playheadPos;
-        float  frac   = (float)(playheadPos - idx);
-        int    idxN   = juce::jmin(idx + 1, sampleLength - 1);
-
-        float sampleL = srcL[idx] * (1.0f - frac) + srcL[idxN] * frac;
-        float sampleR = srcR[idx] * (1.0f - frac) + srcR[idxN] * frac;
-
-        outL[i] = sampleL * currentVelocity;
-        if (outR) outR[i] = sampleR * currentVelocity;
-
-        playheadPos += playbackRate;
+        for (int i = start; i < end; ++i)
+        {
+            if ((int)playheadPos >= sampleLength)
+            {
+                isPlaying = false;
+                break;
+            }
+            const float timingOffset = i < mapSize
+                ? timingMap[static_cast<size_t>(i)] : 0.0f;
+            const double warpDelta = static_cast<double>(timingOffset) * tightness * 2.0;
+            const double playbackRate = juce::jlimit(0.1, 4.0,
+                midiRatio + warpDelta) * sourceSampleRate / sampleRate;
+            const int idx = static_cast<int>(playheadPos);
+            const float frac = static_cast<float>(playheadPos - idx);
+            const int idxN = juce::jmin(idx + 1, sampleLength - 1);
+            const float sampleL = srcL[idx] * (1.0f - frac) + srcL[idxN] * frac;
+            const float sampleR = srcR[idx] * (1.0f - frac) + srcR[idxN] * frac;
+            const float leftOrMono = outR != nullptr ? sampleL : (sampleL + sampleR) * 0.5f;
+            outL[i] += leftOrMono * currentVelocity * outputGain;
+            if (outR)
+                outR[i] += sampleR * currentVelocity * outputGain;
+            playheadPos += playbackRate;
+        }
+    };
+    int cursor = 0;
+    for (const auto meta : midi)
+    {
+        const int position = juce::jlimit(cursor, numSamples, meta.samplePosition);
+        render(cursor, position);
+        const auto msg = meta.getMessage();
+        if (msg.isNoteOn())
+            triggerNote(msg.getNoteNumber(), msg.getFloatVelocity());
+        else if (msg.isNoteOff())
+            releaseNote(msg.getNoteNumber());
+        else if (msg.isAllNotesOff() || msg.isAllSoundOff())
+            releaseNote(0);
+        cursor = position;
     }
+    render(cursor, numSamples);
 }
